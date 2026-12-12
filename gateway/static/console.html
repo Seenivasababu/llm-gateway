@@ -1,0 +1,129 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Prism Ops Console</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<style>
+  :root { --bg:#0f1117; --panel:#171a23; --line:#2a2f3d; --text:#e6e8ee; --muted:#8a91a5; --ok:#3ecf8e; --warn:#f5a524; --bad:#f2555a; --accent:#8b7bff; }
+  * { box-sizing: border-box; }
+  body { margin:0; font:14px/1.45 system-ui, -apple-system, Segoe UI, sans-serif; background:var(--bg); color:var(--text); }
+  header { display:flex; align-items:center; gap:16px; padding:14px 24px; border-bottom:1px solid var(--line); }
+  header h1 { font-size:18px; margin:0; } header h1 span { color:var(--accent); }
+  header .grow { flex:1; }
+  input, select, button { background:var(--panel); color:var(--text); border:1px solid var(--line); border-radius:6px; padding:6px 10px; font:inherit; }
+  button { cursor:pointer; } button:hover { border-color:var(--accent); }
+  main { padding:20px 24px; display:grid; gap:20px; }
+  .cards { display:grid; grid-template-columns:repeat(auto-fit,minmax(170px,1fr)); gap:12px; }
+  .card { background:var(--panel); border:1px solid var(--line); border-radius:10px; padding:14px; }
+  .card .v { font-size:24px; font-weight:600; } .card .l { color:var(--muted); font-size:12px; text-transform:uppercase; letter-spacing:.04em; }
+  section { background:var(--panel); border:1px solid var(--line); border-radius:10px; padding:14px; overflow:auto; }
+  section h2 { margin:0 0 10px; font-size:15px; }
+  table { width:100%; border-collapse:collapse; font-size:13px; }
+  th, td { text-align:left; padding:6px 8px; border-bottom:1px solid var(--line); white-space:nowrap; }
+  th { color:var(--muted); font-weight:500; }
+  td.wrap { white-space:normal; max-width:420px; color:var(--muted); }
+  .pill { display:inline-block; padding:1px 8px; border-radius:999px; font-size:12px; border:1px solid var(--line); }
+  .ok { color:var(--ok); border-color:var(--ok); } .warn { color:var(--warn); border-color:var(--warn); } .bad { color:var(--bad); border-color:var(--bad); }
+  .muted { color:var(--muted); } #err { color:var(--bad); }
+  .two { display:grid; grid-template-columns:1fr 1fr; gap:20px; } @media (max-width:1000px){ .two { grid-template-columns:1fr; } }
+</style>
+</head>
+<body>
+<header>
+  <h1><span>&#9670;</span> Prism Ops Console</h1>
+  <div class="grow"></div>
+  <span id="err"></span>
+  <label class="muted">Admin token <input id="token" type="password" size="24"></label>
+  <label class="muted">Key filter <select id="keyFilter"><option value="">all keys</option></select></label>
+  <button id="refresh">Refresh</button>
+  <label class="muted"><input type="checkbox" id="auto" checked> auto (3s)</label>
+</header>
+<main>
+  <div class="cards" id="cards"></div>
+  <section><h2>Usage by key <span class="muted">(this month)</span></h2><table id="usage"></table></section>
+  <div class="two">
+    <section><h2>Semantic cache</h2><table id="cache"></table></section>
+    <section><h2>Provider health <span class="muted">(rolling window)</span></h2><table id="health"></table></section>
+  </div>
+  <section><h2>Recent requests</h2><table id="logs"></table></section>
+</main>
+<script>
+const $ = (id) => document.getElementById(id);
+const tokenInput = $("token");
+tokenInput.value = localStorage.getItem("prismAdminToken") || "prism-admin-demo-token";
+tokenInput.addEventListener("change", () => { localStorage.setItem("prismAdminToken", tokenInput.value); load(); });
+const esc = (v) => String(v ?? "").replace(/[&<>"']/g, (c) => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+const pct = (x) => (x * 100).toFixed(1) + "%";
+const usd = (x) => "$" + Number(x).toFixed(6);
+const mask = (k) => k ? k.slice(0, 10) + "…" + k.slice(-3) : "";
+
+async function api(path) {
+  const res = await fetch(path, { headers: { "X-Admin-Token": tokenInput.value } });
+  if (!res.ok) throw new Error(`${path}: HTTP ${res.status}`);
+  return res.json();
+}
+function table(el, headers, rows) {
+  el.innerHTML = "<tr>" + headers.map((h) => `<th>${esc(h)}</th>`).join("") + "</tr>" +
+    (rows.length ? rows.join("") : `<tr><td colspan="${headers.length}" class="muted">no data yet</td></tr>`);
+}
+function statusPill(s) {
+  const cls = s === "ok" || s === "cache_hit" ? "ok" : s.startsWith("rejected") ? "warn" : "bad";
+  return `<span class="pill ${cls}">${esc(s)}</span>`;
+}
+
+async function load() {
+  try {
+    const key = $("keyFilter").value;
+    const [usage, keys, cache, health, logs] = await Promise.all([
+      api("/admin/usage"), api("/admin/keys"), api("/admin/cache/stats"),
+      api("/admin/providers/health"), api("/admin/logs?limit=40" + (key ? "&key=" + encodeURIComponent(key) : "")),
+    ]);
+    $("err").textContent = "";
+
+    const sel = $("keyFilter");
+    if (sel.options.length === 1) keys.keys.forEach((k) => sel.add(new Option(`${k.team} (${k.key_hint})`, k.key)));
+
+    const totals = usage.keys.reduce((a, k) => ({ req: a.req + k.requests, rej: a.rej + k.rejected_or_failed,
+      tok: a.tok + k.total_tokens, cost: a.cost + k.cost_usd }), { req: 0, rej: 0, tok: 0, cost: 0 });
+    const served = logs.logs.filter((l) => l.billable && l.retries === 0 && l.upstream_ms != null);
+    const added = served.length ? served.reduce((a, l) => a + (l.latency_ms - l.upstream_ms), 0) / served.length : 0;
+    $("cards").innerHTML = [
+      ["Served requests", totals.req], ["Rejected / failed", totals.rej], ["Tokens", totals.tok.toLocaleString()],
+      ["Spend", usd(totals.cost)], ["Cache hit rate", pct(cache.hit_rate)],
+      ["Avg gateway overhead", added.toFixed(1) + " ms"],
+    ].map(([l, v]) => `<div class="card"><div class="l">${l}</div><div class="v">${v}</div></div>`).join("");
+
+    const keyInfo = Object.fromEntries(keys.keys.map((k) => [k.key, k]));
+    table($("usage"), ["Team", "Key", "Requests", "Rejected", "Prompt tok", "Completion tok", "Cost", "Cache hits", "Budget", "Spent", "RPM now / limit", "Allowlist"],
+      usage.keys.map((u) => { const k = keyInfo[u.key]; const b = u.budget;
+        return `<tr><td>${esc(u.team)}</td><td class="muted">${esc(mask(u.key))}</td><td>${u.requests}</td><td>${u.rejected_or_failed}</td>
+        <td>${u.prompt_tokens}</td><td>${u.completion_tokens}</td><td>${usd(u.cost_usd)}</td><td>${u.cache_hits}</td>
+        <td>$${esc(b.monthly_budget_usd)} ${b.exhausted ? '<span class="pill bad">exhausted</span>' : ""}</td><td>$${esc(b.spent_usd)}</td>
+        <td>${k.requests_last_minute} / ${k.requests_per_minute}</td><td>${esc(k.model_allowlist.join(", "))}</td></tr>`; }));
+
+    table($("cache"), ["Team", "Enabled", "Threshold", "Hits", "Misses", "Bypassed", "Entries", "Hit rate"],
+      cache.keys.map((c) => `<tr><td>${esc(c.team)}</td><td>${c.enabled ? "yes" : "no"}</td><td>${c.threshold ?? "-"}</td>
+        <td>${c.hits}</td><td>${c.misses}</td><td>${c.bypassed}</td><td>${c.entries}</td><td>${pct(c.hit_rate)}</td></tr>`));
+
+    table($("health"), ["Provider", "Status", "Calls", "Errors", "Error rate", "p95 ms", "Last error"],
+      health.providers.map((p) => `<tr><td>${esc(p.provider)}</td>
+        <td><span class="pill ${p.healthy ? "ok" : "bad"}">${p.healthy ? "healthy" : "degraded"}</span></td>
+        <td>${p.calls}</td><td>${p.errors}</td><td>${pct(p.error_rate)}</td><td>${p.p95_latency_ms ?? "-"}</td><td>${esc(p.last_error ?? "-")}</td></tr>`));
+
+    table($("logs"), ["Time (UTC)", "Team", "Model", "Served by", "Status", "Cache", "Fallback", "Retries", "Tokens", "Cost", "Latency", "Route / error"],
+      logs.logs.map((l) => `<tr><td class="muted">${esc(l.created_at.slice(11, 19))}</td><td>${esc(l.team ?? l.key_hint ?? "?")}</td>
+        <td>${esc(l.requested_model ?? "-")}${l.stream ? ' <span class="pill">stream</span>' : ""}</td>
+        <td>${esc(l.resolved_provider ? l.resolved_provider + "/" + l.resolved_model : "-")}</td><td>${statusPill(l.status)}</td>
+        <td>${esc(l.cache)}</td><td>${l.fallback ? '<span class="pill warn">fallback</span>' : ""}</td><td>${l.retries}</td>
+        <td>${l.prompt_tokens + l.completion_tokens}</td><td>$${esc(l.cost_usd)}</td><td>${l.latency_ms} ms</td>
+        <td class="wrap">${esc(l.route_reason || l.error_type || "")}</td></tr>`));
+  } catch (e) { $("err").textContent = e.message; }
+}
+$("refresh").onclick = load;
+$("keyFilter").onchange = load;
+setInterval(() => { if ($("auto").checked) load(); }, 3000);
+load();
+</script>
+</body>
+</html>
